@@ -121,6 +121,18 @@ export const consent = {
     phones.map(normalizePhone).forEach((p) => optOutSet.delete(p)),
 };
 
+/** Tamaño de las estructuras en memoria, para runtimeMonitor. */
+export function getBulkStats() {
+  return {
+    bulks: BULKS.size,
+    limiters: perClientLimiter.size,
+    optIn: optInSet.size,
+    optOut: optOutSet.size,
+    blacklist: blacklistSet.size,
+    dailyCount: dailyCount.size,
+  };
+}
+
 export function listBulks() {
   return Array.from(BULKS.values()).map((b) => ({
     bulkId: b.meta.bulkId,

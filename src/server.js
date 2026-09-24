@@ -19,6 +19,7 @@ import reminderJob from "./jobs/reminderJob.js";
 import { reconnectPersistedSessions, getState } from "./sessions/baileysManager.js";
 import { setIo } from "./utils/logBuffer.js";
 import { logger } from "./utils/logger.js";
+import { startRuntimeMonitor } from "./utils/runtimeMonitor.js";
 
 // --- Blindaje global del proceso ---
 // NO hacemos process.exit: PM2 gestiona el ciclo de vida.
@@ -209,6 +210,7 @@ httpServer.listen(env.PORT, () => {
   console.log(`🚀 API lista en http://localhost:${env.PORT}`);
 
   reminderJob();
+  startRuntimeMonitor(io);
 
   // Reconectar sesiones que tenían credenciales al momento del último reinicio.
   // Se retrasa 3 s para que Socket.IO termine de inicializarse antes de emitir eventos.

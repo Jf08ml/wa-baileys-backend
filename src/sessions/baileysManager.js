@@ -18,6 +18,7 @@ const SESSION_STATE = {};   // clientId -> { status, reason, lastQrAt, lastReady
 const CREATING = new Map(); // clientId -> Promise  — MUTEX anti-socket-duplicado
 const DESTROYING = new Set(); // clientIds en destrucción intencional — bloquea reconexión automática
 const BACKOFF = new Map();  // clientId -> número de intento actual (backoff exponencial)
+const STATS = { opens: 0, closes: 0 }; // contadores desde el arranque, para correlacionar churn de sockets con memoria (ver getRuntimeStats)
 
 // clientId -> Map<messageId, { errorCode, ts }> — acks de error (ej. "463"
 // account restricted) que WhatsApp envía de forma ASÍNCRONA después de que
@@ -116,6 +117,7 @@ const BACKOFF_DELAYS = [2_000, 5_000, 10_000, 30_000];
 // DisconnectReasons que NO deben disparar reconexión automática
 const NO_RECONNECT_REASONS = new Set([
   DisconnectReason.loggedOut,           // 401 — sesión cerrada por el usuario en el teléfono
+  DisconnectReason.forbidden,           // 403 — WhatsApp rechaza la cuenta; reintentar solo daña la reputación de la IP
   DisconnectReason.badSession,          // 500 — estado Signal corrompido
   DisconnectReason.multideviceMismatch, // 411 — conflicto entre dispositivos
   DisconnectReason.connectionReplaced,  // 440 — otra instancia tomó la sesión
@@ -126,6 +128,19 @@ const CLEAN_AUTH_REASONS = new Set([
   DisconnectReason.badSession,
   DisconnectReason.multideviceMismatch,
 ]);
+
+// Subset definitivo: las credenciales siguen en disco (el monitor las lista) pero no hay
+// nada que reconectar hasta que el usuario vuelva a vincular. Se deja un marcador para que
+// reconnectPersistedSessions no las reintente en cada arranque.
+const DEAD_SESSION_REASONS = new Set([
+  DisconnectReason.loggedOut,
+  DisconnectReason.forbidden,
+]);
+const DEAD_MARKER_FILE = "dead.json";
+
+// Pausa entre reconexiones al arrancar. Medido en producción: hasta 15 sesiones
+// reconectando en un mismo minuto se recuperan en 2–11 s sin problema.
+const RECONNECT_STAGGER_MS = 1_000;
 
 // ---------------------------------------------------------------------------
 // Utilidades internas
@@ -142,6 +157,31 @@ function deleteAuthDir(clientId) {
     logger.warn("[session] auth dir eliminado por sesión inválida", { clientId });
   } catch (e) {
     logger.error("[session] no se pudo eliminar auth dir", { clientId, error: e?.message });
+  }
+}
+
+function markSessionDead(clientId, reason) {
+  try {
+    fs.writeFileSync(
+      path.join(env.AUTH_ROOT, clientId, DEAD_MARKER_FILE),
+      JSON.stringify({ reason: String(reason), ts: Date.now() })
+    );
+  } catch (e) {
+    logger.warn("[session] no se pudo escribir el marcador de sesión muerta", { clientId, error: e?.message });
+  }
+}
+
+function clearDeadMarker(clientId) {
+  try {
+    fs.rmSync(path.join(env.AUTH_ROOT, clientId, DEAD_MARKER_FILE), { force: true });
+  } catch {}
+}
+
+function readDeadMarker(clientId) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(env.AUTH_ROOT, clientId, DEAD_MARKER_FILE), "utf-8"));
+  } catch {
+    return null;
   }
 }
 
@@ -319,6 +359,8 @@ async function _doCreate({ clientId, io, phoneNumber }) {
   let lastQrEmitted = null;
   let lastQrSeq = 0;
   let pairingRequested = false;
+  let sawQr = false;  // este socket llegó a mostrar QR/pairing code
+  let wasOpen = false; // este socket llegó a abrir conexión
 
   // -------------------------------------------------------------------------
   // LISTENER: creds.update — persistir credenciales (FASE 2)
@@ -343,12 +385,16 @@ async function _doCreate({ clientId, io, phoneNumber }) {
       const { connection, lastDisconnect, qr } = u;
       const statusCode = lastDisconnect?.error?.output?.statusCode;
 
-      // Log estructurado de cada cambio de estado (FASE 5)
+      if (qr) sawQr = true;
+
+      // Log estructurado de cada cambio de estado (FASE 5). `error` distingue cierres con el
+      // mismo statusCode (ej. 408: "QR refs attempts ended" vs "Connection was lost").
       logger.info("[session] connection.update", {
         clientId,
         connection: connection ?? "n/a",
         statusCode: statusCode ?? "n/a",
         ts: new Date().toISOString(),
+        ...(lastDisconnect?.error?.message && { error: lastDisconnect.error.message }),
       });
 
       // --- Pairing code (phoneNumber en lugar de QR) ---
@@ -400,7 +446,10 @@ async function _doCreate({ clientId, io, phoneNumber }) {
 
       // --- Conexión abierta ---
       if (connection === "open") {
+        wasOpen = true;
+        STATS.opens += 1;
         resetBackoff(clientId); // reconexión exitosa → contador de backoff a cero
+        clearDeadMarker(clientId); // la sesión volvió a vincularse: ya no está muerta
         setState(clientId, {
           lastReadyAt: Date.now(),
           me: sock.user || null,
@@ -413,6 +462,8 @@ async function _doCreate({ clientId, io, phoneNumber }) {
 
       // --- Conexión cerrada (FASE 3) ---
       if (connection === "close") {
+        STATS.closes += 1;
+
         // Cierre intencional (logout / restart manual) → no reconectar
         if (DESTROYING.has(clientId)) {
           logger.info("[session] cierre intencional detectado, sin reconexión", { clientId });
@@ -431,10 +482,36 @@ async function _doCreate({ clientId, io, phoneNumber }) {
           return;
         }
 
+        // QR/pairing code sin usar: Baileys agota los refrescos (60 s + 5×20 s) y cierra con 408
+        // "QR refs attempts ended". Sin este corte el backoff creaba otro socket y otro QR para
+        // siempre (bucle de ~3 min por sesión, visto en producción). Solo aplica a un socket que
+        // mostró QR y nunca abrió; cualquier otro 408 sigue siendo recuperable.
+        const qrExpired =
+          statusCode === DisconnectReason.timedOut &&
+          sawQr &&
+          !wasOpen &&
+          /QR refs/i.test(lastDisconnect?.error?.message || "");
+        if (qrExpired) {
+          const linked = Boolean(state.creds?.me);
+          logger.warn("[session] QR sin escanear, sesión detenida sin reconexión", { clientId, linked });
+          delete SESSIONS[clientId];
+          resetBackoff(clientId);
+          if (linked) {
+            // Cuenta ya vinculada que WhatsApp dejó de reconocer: se conservan las credenciales
+            // (el monitor las lista) pero no se reconectan al arrancar.
+            markSessionDead(clientId, "qr_timeout");
+          } else {
+            deleteAuthDir(clientId); // nunca llegó a vincularse: no hay nada que conservar
+          }
+          emitStatus(io, clientId, "disconnected", "qr_timeout");
+          return;
+        }
+
         // Razón fatal sin posibilidad de corrección automática → no reconectar
         if (NO_RECONNECT_REASONS.has(statusCode)) {
           logger.warn("[session] desconexión sin reconexión automática", { clientId, statusCode });
           delete SESSIONS[clientId];
+          if (DEAD_SESSION_REASONS.has(statusCode)) markSessionDead(clientId, statusCode);
           emitStatus(io, clientId, "disconnected", String(statusCode));
           return;
         }
@@ -753,26 +830,49 @@ export async function reconnectPersistedSessions(io) {
     return;
   }
 
-  const clientIds = entries
+  const persisted = entries
     .filter((d) => d.isDirectory())
     .map((d) => d.name)
     .filter((id) =>
       fs.existsSync(path.join(env.AUTH_ROOT, id, "creds.json"))
     );
 
-  if (clientIds.length === 0) {
+  if (persisted.length === 0) {
     logger.info("[session] sin sesiones persistidas para reconectar al arranque");
+    return;
+  }
+
+  // Las sesiones marcadas como muertas (401/403/QR vencido) no se reintentan: reconectar
+  // credenciales que WhatsApp ya rechazó solo genera tráfico inútil desde nuestra IP.
+  const clientIds = [];
+  const skipped = [];
+  for (const id of persisted) {
+    const dead = readDeadMarker(id);
+    if (!dead) {
+      clientIds.push(id);
+      continue;
+    }
+    skipped.push(id);
+    // Sin socket no habrá eventos: deja el motivo visible en /api/sessions y /api/status.
+    setState(id, { status: "disconnected", reason: String(dead.reason ?? "") });
+  }
+
+  if (clientIds.length === 0) {
+    logger.info("[session] solo hay sesiones muertas, nada que reconectar al arranque", {
+      skippedDead: skipped.length,
+    });
     return;
   }
 
   logger.info("[session] reconectando sesiones persistidas", {
     count: clientIds.length,
+    skippedDead: skipped.length,
     clientIds,
   });
 
   for (const clientId of clientIds) {
     // Escalonar las reconexiones para no saturar la CPU/red al arrancar
-    await new Promise((r) => setTimeout(r, 2_000));
+    await new Promise((r) => setTimeout(r, RECONNECT_STAGGER_MS));
     getOrCreateClient({ clientId, io }).catch((e) => {
       logger.error("[session] error reconectando sesión persistida", {
         clientId,
@@ -780,6 +880,35 @@ export async function reconnectPersistedSessions(io) {
       });
     });
   }
+}
+
+/**
+ * Métricas internas para runtimeMonitor: tamaño de las estructuras en memoria y contadores
+ * de aperturas/cierres de socket. Sirven para ver qué crece (y si crece con el churn de
+ * reconexiones) mientras se investiga la fuga de heap.
+ */
+export function getRuntimeStats() {
+  const sessionsByStatus = {};
+  for (const st of Object.values(SESSION_STATE)) {
+    const k = st?.status || "unknown";
+    sessionsByStatus[k] = (sessionsByStatus[k] || 0) + 1;
+  }
+
+  let messageContext = 0;
+  for (const byMsg of MESSAGE_CONTEXT.values()) messageContext += byMsg.size;
+  let ackErrors = 0;
+  for (const byMsg of MESSAGE_ACK_ERRORS.values()) ackErrors += byMsg.size;
+
+  return {
+    sockets: Object.keys(SESSIONS).length,
+    sessionsByStatus,
+    creating: CREATING.size,
+    backoff: BACKOFF.size,
+    messageContext,
+    ackErrors,
+    opens: STATS.opens,
+    closes: STATS.closes,
+  };
 }
 
 export const __state = { getState, getSessionView, SESSIONS };
