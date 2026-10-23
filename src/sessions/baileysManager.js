@@ -244,19 +244,39 @@ function emitStatus(io, clientId, code, reason = "") {
 }
 
 /**
- * Reenvía un mensaje al backend de AgenditApp para que el agente lo procese.
+ * Destino de los mensajes entrantes de una sesión. Las sesiones listadas en
+ * MISESCORTS_CLIENT_IDS van SOLO al webhook de Mis Escorts (nunca a
+ * AgenditApp); cualquier otra sesión conserva el destino de siempre.
+ * null = no reenviar.
+ */
+function inboundTarget(clientId) {
+  if (env.MISESCORTS_CLIENT_IDS.has(clientId)) {
+    if (!env.MISESCORTS_WEBHOOK_URL || !env.MISESCORTS_WEBHOOK_SECRET) return null;
+    return { url: env.MISESCORTS_WEBHOOK_URL, secret: env.MISESCORTS_WEBHOOK_SECRET };
+  }
+  if (!env.AGENDITAPP_BACKEND_URL || !env.WA_AGENT_SECRET) return null;
+  return {
+    url: `${env.AGENDITAPP_BACKEND_URL}/api/wa-agent/message`,
+    secret: env.WA_AGENT_SECRET,
+  };
+}
+
+/**
+ * Reenvía un mensaje al backend de AgenditApp (o de Mis Escorts, ver
+ * inboundTarget) para que lo procese.
  * Fire-and-forget: el caller debe manejar el .catch() — nunca await aquí.
  */
 async function forwardToAgent(payload) {
-  if (!env.AGENDITAPP_BACKEND_URL || !env.WA_AGENT_SECRET) return;
+  const target = inboundTarget(payload.clientId);
+  if (!target) return;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 5_000);
   try {
-    await fetch(`${env.AGENDITAPP_BACKEND_URL}/api/wa-agent/message`, {
+    await fetch(target.url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-WA-Agent-Secret": env.WA_AGENT_SECRET,
+        "X-WA-Agent-Secret": target.secret,
       },
       body: JSON.stringify(payload),
       signal: controller.signal,
@@ -597,11 +617,12 @@ async function _doCreate({ clientId, io, phoneNumber }) {
   });
 
   // -------------------------------------------------------------------------
-  // LISTENER: messages.upsert — reenvío al agente AgenditApp
+  // LISTENER: messages.upsert — reenvío al agente AgenditApp (o a Mis
+  // Escorts, según inboundTarget)
   // -------------------------------------------------------------------------
   sock.ev.on("messages.upsert", ({ messages, type }) => {
     if (type !== "notify") return;
-    if (!env.AGENDITAPP_BACKEND_URL || !env.WA_AGENT_SECRET) return;
+    if (!inboundTarget(clientId)) return;
 
     const meId = getState(clientId).me?.id;
     const orgPhone = meId
@@ -757,7 +778,7 @@ export async function logoutClient(clientId, io) {
   }
 }
 
-export async function sendMessageSafe(clientId, { phone, message, image, externalRef }) {
+export async function sendMessageSafe(clientId, { phone, message, image, externalRef, checkExists = false }) {
   const sock = getClient(clientId);
   if (!sock) throw new Error("Sesión no encontrada");
 
@@ -772,6 +793,13 @@ export async function sendMessageSafe(clientId, { phone, message, image, externa
   const jid = clean.endsWith("@s.whatsapp.net")
     ? clean
     : `${clean}@s.whatsapp.net`;
+
+  // Opt-in (solo quien lo pide, p. ej. Mis Escorts): confirma que el número
+  // tenga WhatsApp antes de enviar. AgenditApp no lo manda y no cambia nada.
+  if (checkExists) {
+    const [found] = (await withTimeout(sock.onWhatsApp(jid), 10_000)) || [];
+    if (!found?.exists) throw new Error("not_on_whatsapp");
+  }
 
   const track = (result) => {
     if (externalRef && result?.id) setMessageContext(clientId, result.id, externalRef);

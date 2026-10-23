@@ -25,6 +25,9 @@ router.get("/status/:clientId", (req, res) => {
     qrAgeMs: age,
     qrExpiresInMs,
     me: st.me || null,
+    // Código de vinculación vigente (flujo /session/pairing), para quien no
+    // escucha Socket.IO (p. ej. scripts/link-session.mjs). Campo nuevo y aditivo.
+    pairingCode: st.status === "ready" ? null : st.lastPairingPayload?.code || null,
   });
 });
 
