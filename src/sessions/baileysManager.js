@@ -1,5 +1,7 @@
 // src/sessions/baileysManager.js
 import makeWASocket, {
+  AuthFileCorruptError,
+  DEFAULT_CONNECTION_CONFIG,
   DisconnectReason,
   useMultiFileAuthState,
   WAMessageStatus,
@@ -303,16 +305,16 @@ function withTimeout(promise, ms) {
 // Versión Baileys
 // ---------------------------------------------------------------------------
 
-// Build de WA Web fijada manualmente: fetchLatestBaileysVersion() puede devolver
-// builds nuevas que WhatsApp rechaza con 405 "Connection Failure" al registrar
-// dispositivos nuevos (bug reportado en WhiskeySockets/Baileys#2370). Se fija una
-// build estable confirmada por la comunidad hasta que se resuelva upstream.
-const PINNED_WA_VERSION = [2, 3000, 1033893291];
-
+// Build de WA Web que trae la versión instalada de Baileys (Defaults). Antes se fijaba
+// a mano [2, 3000, 1033893291] por el 405 de WhiskeySockets/Baileys#2370, cerrado en
+// 7.0.x; desde entonces una build vieja es justamente lo que provoca el 405
+// (WhiskeySockets/Baileys#2990). Al subir Baileys se actualiza sola. No se usa
+// fetchLatestBaileysVersion(): hace una petición de red en cada arranque y, si falla,
+// cae igualmente a esta build.
 export async function initBaileysVersion() {
   if (!BAILEYS_VERSION) {
-    BAILEYS_VERSION = PINNED_WA_VERSION;
-    logger.info("[session] Baileys version fijada (workaround 405)", { version: BAILEYS_VERSION.join(".") });
+    BAILEYS_VERSION = DEFAULT_CONNECTION_CONFIG.version;
+    logger.info("[session] versión de WA Web (default de Baileys)", { version: BAILEYS_VERSION.join(".") });
   }
   return BAILEYS_VERSION;
 }
@@ -352,7 +354,26 @@ async function _doCreate({ clientId, io, phoneNumber }) {
   const authDir = path.join(env.AUTH_ROOT, clientId);
   ensureDir(authDir);
 
-  const { state, saveCreds } = await useMultiFileAuthState(authDir);
+  let authState;
+  try {
+    authState = await useMultiFileAuthState(authDir);
+  } catch (e) {
+    // Desde Baileys 7.1 un archivo de auth ilegible (y sin .bak válido) lanza
+    // AuthFileCorruptError; antes Baileys arrancaba en silencio una sesión vacía.
+    // Igual que con badSession (CLEAN_AUTH_REASONS): el estado Signal no sirve, se
+    // borra y se arranca limpio → QR nuevo. Si nadie lo escanea, el corte de "QR sin
+    // escanear" la detiene y el health check de AgenditApp avisa a la organización.
+    // Conservar los archivos bloquearía cualquier nuevo vínculo (volvería a lanzar).
+    if (!(e instanceof AuthFileCorruptError)) throw e;
+    logger.error("[session] credenciales corruptas, se eliminan y se pide nuevo vínculo", {
+      clientId,
+      error: e?.message,
+    });
+    deleteAuthDir(clientId);
+    ensureDir(authDir);
+    authState = await useMultiFileAuthState(authDir);
+  }
+  const { state, saveCreds } = authState;
   const version = await initBaileysVersion();
 
   const sock = makeWASocket({
