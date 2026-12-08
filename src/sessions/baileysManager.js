@@ -20,6 +20,7 @@ const SESSION_STATE = {};   // clientId -> { status, reason, lastQrAt, lastReady
 const CREATING = new Map(); // clientId -> Promise  — MUTEX anti-socket-duplicado
 const DESTROYING = new Set(); // clientIds en destrucción intencional — bloquea reconexión automática
 const BACKOFF = new Map();  // clientId -> número de intento actual (backoff exponencial)
+const BAD_SESSION_STREAK = new Map(); // clientId -> cierres 500 seguidos sin abrir (ver BAD_SESSION_MAX_STREAK)
 const STATS = { opens: 0, closes: 0 }; // contadores desde el arranque, para correlacionar churn de sockets con memoria (ver getRuntimeStats)
 
 // clientId -> Map<messageId, { errorCode, ts }> — acks de error (ej. "463"
@@ -116,20 +117,29 @@ const QR_TTL_MS = 20_000;
 // Backoff exponencial: 2 s → 5 s → 10 s → 30 s (máximo)
 const BACKOFF_DELAYS = [2_000, 5_000, 10_000, 30_000];
 
-// DisconnectReasons que NO deben disparar reconexión automática
+// DisconnectReasons que NO deben disparar reconexión automática.
+// El 500 (badSession) NO está aquí: Baileys lo asigna por defecto a cualquier
+// <stream:error> que no reconoce (getErrorCodeFromStreamError, WhiskeySockets/Baileys#2899),
+// no a un estado Signal corrupto. En producción los 119 cierres 500 medidos (dic 2026) fueron
+// "Stream Errored (ack)" por estados de contactos sin confirmar (#2858) y la sesión seguía
+// siendo válida: borrar credenciales obligó a 24 negocios a reescanear el QR, uno 45 veces.
+// Se trata como recuperable, con el tope de BAD_SESSION_MAX_STREAK más abajo.
 const NO_RECONNECT_REASONS = new Set([
   DisconnectReason.loggedOut,           // 401 — sesión cerrada por el usuario en el teléfono
   DisconnectReason.forbidden,           // 403 — WhatsApp rechaza la cuenta; reintentar solo daña la reputación de la IP
-  DisconnectReason.badSession,          // 500 — estado Signal corrompido
   DisconnectReason.multideviceMismatch, // 411 — conflicto entre dispositivos
   DisconnectReason.connectionReplaced,  // 440 — otra instancia tomó la sesión
 ]);
 
 // Subset que además necesita borrar el auth del disco antes de detenerse
 const CLEAN_AUTH_REASONS = new Set([
-  DisconnectReason.badSession,
   DisconnectReason.multideviceMismatch,
 ]);
+
+// Cierres 500 seguidos sin llegar a abrir antes de dejar de reconectar. Una sesión que abre
+// y vuelve a caer (p. ej. cada 50 min por #2858) reinicia la racha y nunca se detiene; solo
+// una que ya no logra conectar se marca muerta, conservando las credenciales.
+const BAD_SESSION_MAX_STREAK = 3;
 
 // Subset definitivo: las credenciales siguen en disco (el monitor las lista) pero no hay
 // nada que reconectar hasta que el usuario vuelva a vincular. Se deja un marcador para que
@@ -228,8 +238,11 @@ function getBackoffDelay(clientId) {
   return delay;
 }
 
+// Se llama al abrir, en restart/logout manual y al detener una sesión: en todos esos casos
+// también termina una racha de cierres 500.
 function resetBackoff(clientId) {
   BACKOFF.delete(clientId);
+  BAD_SESSION_STREAK.delete(clientId);
 }
 
 function setState(clientId, patch) {
@@ -360,8 +373,7 @@ async function _doCreate({ clientId, io, phoneNumber }) {
   } catch (e) {
     // Desde Baileys 7.1 un archivo de auth ilegible (y sin .bak válido) lanza
     // AuthFileCorruptError; antes Baileys arrancaba en silencio una sesión vacía.
-    // Igual que con badSession (CLEAN_AUTH_REASONS): el estado Signal no sirve, se
-    // borra y se arranca limpio → QR nuevo. Si nadie lo escanea, el corte de "QR sin
+    // El estado de auth no se puede leer: se borra y se arranca limpio → QR nuevo. Si nadie lo escanea, el corte de "QR sin
     // escanear" la detiene y el health check de AgenditApp avisa a la organización.
     // Conservar los archivos bloquearía cualquier nuevo vínculo (volvería a lanzar).
     if (!(e instanceof AuthFileCorruptError)) throw e;
@@ -555,6 +567,25 @@ async function _doCreate({ clientId, io, phoneNumber }) {
           if (DEAD_SESSION_REASONS.has(statusCode)) markSessionDead(clientId, statusCode);
           emitStatus(io, clientId, "disconnected", String(statusCode));
           return;
+        }
+
+        // 500 repetido sin llegar a abrir → la cuenta ya no conecta: se detiene sin borrar
+        // credenciales (el health check de AgenditApp avisa; restart o nuevo vínculo la retoman).
+        if (statusCode === DisconnectReason.badSession) {
+          const streak = (BAD_SESSION_STREAK.get(clientId) || 0) + 1;
+          BAD_SESSION_STREAK.set(clientId, streak);
+          if (streak >= BAD_SESSION_MAX_STREAK) {
+            logger.warn("[session] 500 repetido sin conectar, sesión detenida (credenciales conservadas)", {
+              clientId,
+              streak,
+              error: lastDisconnect?.error?.message,
+            });
+            resetBackoff(clientId);
+            delete SESSIONS[clientId];
+            markSessionDead(clientId, "bad_session");
+            emitStatus(io, clientId, "disconnected", String(statusCode));
+            return;
+          }
         }
 
         // Desconexión recuperable → reconexión con backoff exponencial
@@ -953,6 +984,7 @@ export function getRuntimeStats() {
     sessionsByStatus,
     creating: CREATING.size,
     backoff: BACKOFF.size,
+    badSessionStreak: BAD_SESSION_STREAK.size,
     messageContext,
     ackErrors,
     opens: STATS.opens,
