@@ -118,7 +118,7 @@ const QR_TTL_MS = 20_000;
 const BACKOFF_DELAYS = [2_000, 5_000, 10_000, 30_000];
 
 // DisconnectReasons que NO deben disparar reconexión automática.
-// El 500 (badSession) NO está aquí: Baileys lo asigna por defecto a cualquier
+// El 500 (badSession) NO está aquí: hasta 7.1 Baileys lo asignaba (desde 7.2 es 408) a cualquier
 // <stream:error> que no reconoce (getErrorCodeFromStreamError, WhiskeySockets/Baileys#2899),
 // no a un estado Signal corrupto. En producción los 119 cierres 500 medidos (dic 2026) fueron
 // "Stream Errored (ack)" por estados de contactos sin confirmar (#2858) y la sesión seguía
@@ -363,6 +363,24 @@ export async function getOrCreateClient({ clientId, io, phoneNumber }) {
   }
 }
 
+/**
+ * Envuelve el key store para no persistir los `message-secret`.
+ * Desde Baileys 7.2 se guarda un archivo por CADA mensaje con secreto (enviado,
+ * recibido, de grupos, estados e historial) y sin límite de antigüedad: con decenas
+ * de sesiones en useMultiFileAuthState agota los inodos del disco. Solo sirven para
+ * votos de encuestas, ediciones y reacciones cifradas, que este servicio no usa; los
+ * recientes siguen en la caché en memoria de Baileys (1024 por socket).
+ */
+function withoutMessageSecrets(keys) {
+  return {
+    ...keys,
+    set: async (data) => {
+      const { "message-secret": _omitted, ...rest } = data;
+      if (Object.keys(rest).length) await keys.set(rest);
+    },
+  };
+}
+
 async function _doCreate({ clientId, io, phoneNumber }) {
   const authDir = path.join(env.AUTH_ROOT, clientId);
   ensureDir(authDir);
@@ -390,7 +408,7 @@ async function _doCreate({ clientId, io, phoneNumber }) {
 
   const sock = makeWASocket({
     version,
-    auth: state,
+    auth: { creds: state.creds, keys: withoutMessageSecrets(state.keys) },
     printQRInTerminal: false,
     syncFullHistory: false,
     // Fingerprint aleatorio (y estable por sesión, ver getBrowserFingerprint) — un
