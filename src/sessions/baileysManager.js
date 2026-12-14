@@ -123,7 +123,7 @@ const BACKOFF_DELAYS = [2_000, 5_000, 10_000, 30_000];
 // no a un estado Signal corrupto. En producción los 119 cierres 500 medidos (dic 2026) fueron
 // "Stream Errored (ack)" por estados de contactos sin confirmar (#2858) y la sesión seguía
 // siendo válida: borrar credenciales obligó a 24 negocios a reescanear el QR, uno 45 veces.
-// Se trata como recuperable, con el tope de BAD_SESSION_MAX_STREAK más abajo.
+// Se trata como recuperable, más espaciado desde BAD_SESSION_MAX_STREAK (más abajo).
 const NO_RECONNECT_REASONS = new Set([
   DisconnectReason.loggedOut,           // 401 — sesión cerrada por el usuario en el teléfono
   DisconnectReason.forbidden,           // 403 — WhatsApp rechaza la cuenta; reintentar solo daña la reputación de la IP
@@ -136,10 +136,14 @@ const CLEAN_AUTH_REASONS = new Set([
   DisconnectReason.multideviceMismatch,
 ]);
 
-// Cierres 500 seguidos sin llegar a abrir antes de dejar de reconectar. Una sesión que abre
-// y vuelve a caer (p. ej. cada 50 min por #2858) reinicia la racha y nunca se detiene; solo
-// una que ya no logra conectar se marca muerta, conservando las credenciales.
+// Cierres 500 seguidos sin llegar a abrir antes de pasar a reintentos lentos. Un 500 al
+// conectar ("Connection Failure") es un error del servidor de WhatsApp, no de la cuenta: el
+// 2026-12-14 (04:07–04:28 UTC) lo devolvió a la mayoría de las sesiones y, como antes se
+// marcaban muertas a la 3ª, el siguiente arranque solo reconectó 3 de 27. Por eso nunca se
+// abandona: 5 → 10 → 20 → 30 min. AgenditApp avisa igual al negocio, porque la sesión no está "ready".
 const BAD_SESSION_MAX_STREAK = 3;
+const BAD_SESSION_SLOW_DELAY_MS = 5 * 60_000;
+const BAD_SESSION_MAX_DELAY_MS = 30 * 60_000;
 
 // Subset definitivo: las credenciales siguen en disco (el monitor las lista) pero no hay
 // nada que reconectar hasta que el usuario vuelva a vincular. Se deja un marcador para que
@@ -236,6 +240,16 @@ function getBackoffDelay(clientId) {
   const delay = BACKOFF_DELAYS[Math.min(attempt, BACKOFF_DELAYS.length - 1)];
   BACKOFF.set(clientId, attempt + 1);
   return delay;
+}
+
+// Espera tras `streak` cierres 500 seguidos, con ±20 % de variación para que una caída
+// general de WhatsApp no haga reconectar todas las sesiones en el mismo instante.
+function badSessionDelay(streak) {
+  const base = Math.min(
+    BAD_SESSION_SLOW_DELAY_MS * 2 ** (streak - BAD_SESSION_MAX_STREAK),
+    BAD_SESSION_MAX_DELAY_MS
+  );
+  return Math.round(base * (0.8 + Math.random() * 0.4));
 }
 
 // Se llama al abrir, en restart/logout manual y al detener una sesión: en todos esos casos
@@ -587,27 +601,21 @@ async function _doCreate({ clientId, io, phoneNumber }) {
           return;
         }
 
-        // 500 repetido sin llegar a abrir → la cuenta ya no conecta: se detiene sin borrar
-        // credenciales (el health check de AgenditApp avisa; restart o nuevo vínculo la retoman).
+        // Desconexión recuperable → reconexión con backoff exponencial
+        let delay = getBackoffDelay(clientId);
         if (statusCode === DisconnectReason.badSession) {
           const streak = (BAD_SESSION_STREAK.get(clientId) || 0) + 1;
           BAD_SESSION_STREAK.set(clientId, streak);
           if (streak >= BAD_SESSION_MAX_STREAK) {
-            logger.warn("[session] 500 repetido sin conectar, sesión detenida (credenciales conservadas)", {
+            delay = badSessionDelay(streak);
+            logger.warn("[session] 500 repetido sin conectar, se espacian los reintentos", {
               clientId,
               streak,
+              delayMs: delay,
               error: lastDisconnect?.error?.message,
             });
-            resetBackoff(clientId);
-            delete SESSIONS[clientId];
-            markSessionDead(clientId, "bad_session");
-            emitStatus(io, clientId, "disconnected", String(statusCode));
-            return;
           }
         }
-
-        // Desconexión recuperable → reconexión con backoff exponencial
-        const delay = getBackoffDelay(clientId);
         logger.info("[session] desconexión recuperable, reconectando con backoff", {
           clientId,
           statusCode: statusCode ?? "undefined",
@@ -617,6 +625,8 @@ async function _doCreate({ clientId, io, phoneNumber }) {
         delete SESSIONS[clientId];
 
         setTimeout(() => {
+          // La espera puede durar 30 min: si entretanto se desvinculó o se borró, no revivirla
+          if (getState(clientId).status !== "reconnecting") return;
           // Guardia final: si alguien ya recreó la sesión durante el backoff, no crear otra
           if (SESSIONS[clientId] || CREATING.has(clientId) || DESTROYING.has(clientId)) {
             logger.info("[session] sesión ya gestionada durante backoff, skip", { clientId });
@@ -946,7 +956,8 @@ export async function reconnectPersistedSessions(io) {
   const skipped = [];
   for (const id of persisted) {
     const dead = readDeadMarker(id);
-    if (!dead) {
+    // "bad_session" lo escribían versiones anteriores ante un 500 de WhatsApp: no es definitivo.
+    if (!dead || dead.reason === "bad_session") {
       clientIds.push(id);
       continue;
     }
